@@ -452,6 +452,13 @@ mod tests {
     use tracing_test::traced_test;
 
     #[test]
+    fn reverse_zero_items_is_noop() {
+        assert_run_vm!("REVX", [int 0, int 0] => []);
+        assert_run_vm!("REVX", [int 7, int 8, int 0, int 2] => [int 7, int 8]);
+        assert_run_vm!("REVX", [int 7, int 8, int 2, int 0] => [int 8, int 7]);
+    }
+
+    #[test]
     #[traced_test]
     fn blkdrop2() {
         assert_run_vm!(
