@@ -42,6 +42,7 @@ tycho-vm-proc = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+curve25519-dalek = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }

@@ -1066,6 +1066,8 @@ struct OutOfGas;
 pub struct BehaviourModifiers {
     pub stop_on_accept: bool,
     pub chksig_always_succeed: bool,
+    /// Reject small-order and non-canonical Ed25519 public keys in signature opcodes.
+    pub strict_ed25519_keys: bool,
     pub enable_signature_domains: bool,
     pub signature_with_id: Option<i32>,
     #[cfg(feature = "tracing")]
