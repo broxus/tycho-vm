@@ -262,6 +262,34 @@ mod tests {
         Dict::try_from_sorted_slice(&items).unwrap()
     }
 
+    #[test]
+    fn masterchain_deploy_rejects_shared_private_library_dict() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        for depth in [16, 20, 24] {
+            let library = SimpleLib { public: false, root: Cell::empty_cell() };
+            let libraries = Dict::from_raw(Some(shared_dict_root(256, depth, &library)?));
+            let state_init = StateInit {
+                code: Some(Boc::decode(tvmasm!("ACCEPT"))?),
+                libraries,
+                ..Default::default()
+            };
+            let address = StdAddr::new(-1, *CellBuilder::build_from(&state_init)?.repr_hash());
+            let state = make_uninit_with_balance(&address, Tokens::new(1_000_000_000));
+            let msg = make_message(
+                ExtInMsgInfo { dst: address.clone().into(), ..Default::default() },
+                Some(state_init),
+                None,
+            );
+            let started = std::time::Instant::now();
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&address, true, &msg, &state);
+            eprintln!("shared private libraries depth={depth}: {:?}", started.elapsed());
+            assert!(matches!(output, Err(TxError::Skipped)));
+        }
+        Ok(())
+    }
+
     fn set_libraries(state: &mut ExecutorState<'_>, libraries: Dict<HashBytes, SimpleLib>) {
         let AccountState::Active(state) = &mut state.state else {
             panic!("expected active account state");

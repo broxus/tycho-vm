@@ -360,10 +360,14 @@ pub fn check_state_limits(
     // public libraries are ignored and not tracked).
     if check_public_libs {
         let mut public_libs_count = 0;
-        for lib in libs.values() {
-            let Ok(lib) = lib else {
+        for lib in libs.iter() {
+            let Ok((key, lib)) = lib else {
                 return StateLimitsResult::Exceeds;
             };
+
+            if key != *lib.root.repr_hash() {
+                return StateLimitsResult::Exceeds;
+            }
 
             public_libs_count += lib.public as usize;
             if public_libs_count > limits.max_acc_public_libraries as usize {
