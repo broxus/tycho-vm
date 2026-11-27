@@ -1658,7 +1658,7 @@ fn exec_store_int_common(stack: &mut Stack, bits: u16, args: StoreIntArgs) -> Vm
     }
 
     let int_bits = x.bitsize(args.is_signed());
-    if bits < int_bits {
+    if bits < int_bits || !x.has_correct_sign(args.is_signed()) {
         return if args.is_quiet() {
             finish_store_fail(stack, builder, x, 1, args)
         } else {
@@ -2119,6 +2119,16 @@ mod tests {
             "#,
             [] => [],
         );
+    }
+
+    #[test]
+    fn unsigned_store_rejects_negative_values() {
+        assert_run_vm!("PUSHINT -5 NEWC STU 8", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT -5 NEWC PUSHINT 8 STUX", [] => [int 0], exit_code: 5);
+        assert_run_vm!("NEWC PUSHINT -5 STUR 8", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT -5 NEWC STUQ 8", [] => [int -5, builder CellBuilder::new(), int 1]);
+        assert_run_vm!("PUSHINT 255 NEWC STU 8 ENDC CTOS LDU 8 DROP", [] => [int 255]);
+        assert_run_vm!("PUSHINT -1 NEWC STI 8 ENDC CTOS LDI 8 DROP", [] => [int -1]);
     }
 
     #[test]
