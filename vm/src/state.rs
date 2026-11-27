@@ -665,6 +665,7 @@ impl<'a> VmState<'a> {
             let (copy, skip) = match (pass_args, control_data.nargs) {
                 (Some(pass_args), Some(copy)) => (Some(copy as usize), (pass_args - copy) as usize),
                 (Some(pass_args), None) => (Some(pass_args as usize), 0),
+                (None, Some(copy)) => (Some(copy as usize), 0),
                 _ => (None, 0),
             };
 
