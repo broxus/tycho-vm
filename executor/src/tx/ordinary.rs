@@ -223,18 +223,21 @@ impl ExecutorState<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use anyhow::Result;
     use tycho_asm_macros::tvmasm;
     use tycho_types::cell::Lazy;
     use tycho_types::models::{
         Account, AccountState, AccountStatusChange, ComputePhaseSkipReason, CurrencyCollection,
-        ExtInMsgInfo, IntMsgInfo, MsgInfo, OptionalAccount, ShardAccount, SimpleLib, StateInit,
+        ExtInMsgInfo, ExtraCurrencyCollection, IntMsgInfo, MsgInfo, OptionalAccount, OutAction,
+        OwnedRelaxedMessage, RelaxedIntMsgInfo, SendMsgFlags, ShardAccount, SimpleLib, StateInit,
         StdAddr, StorageInfo, StorageUsed, TxInfo,
     };
-    use tycho_types::num::VarUint56;
+    use tycho_types::num::{VarUint56, VarUint248};
 
     use super::*;
-    use crate::tests::{make_default_config, make_default_params, make_message};
+    use crate::tests::{make_default_config, make_default_params, make_message, shared_dict_root};
     use crate::{Executor, PublicLibraryChange};
 
     const STUB_ADDR: StdAddr = StdAddr::new(0, HashBytes::ZERO);
@@ -377,6 +380,157 @@ mod tests {
         let info = tx.load_info()?;
         println!("INFO: {info:#?}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_transaction_enforces_extra_currency_count_limit() -> Result<()> {
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        let account_other: ExtraCurrencyCollection = BTreeMap::from_iter([
+            (1u32, VarUint248::new(1000)),
+            (2u32, VarUint248::new(1000)),
+            (3u32, VarUint248::new(1000)),
+        ])
+        .try_into()?;
+
+        for (entries, should_succeed) in [
+            (
+                vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                true,
+            ),
+            (
+                vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(30)),
+                ],
+                false,
+            ),
+        ] {
+            let expected_other: ExtraCurrencyCollection =
+                BTreeMap::from_iter(entries.clone()).try_into()?;
+            let out_msg: Lazy<OwnedRelaxedMessage> = Lazy::new(&OwnedRelaxedMessage {
+                info: RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection {
+                        tokens: Tokens::ZERO,
+                        other: expected_other.clone(),
+                    },
+                    ..Default::default()
+                }
+                .into(),
+                init: None,
+                body: Cell::empty_cell().into(),
+                layout: None,
+            })?;
+            let actions = CellBuilder::build_from((
+                Cell::default(),
+                OutAction::SendMsg {
+                    mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                    out_msg,
+                },
+            ))?;
+
+            let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
+            let mut code = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
+            code.store_reference(actions)?;
+            let code_boc = Boc::encode(code.build()?);
+
+            let mut state = ExecutorState::new_active(
+                &params,
+                &config,
+                &STUB_ADDR,
+                CurrencyCollection {
+                    tokens: Tokens::new(1_000_000_000),
+                    other: account_other.clone(),
+                },
+                Cell::empty_cell(),
+                code_boc,
+            );
+            let info = state.run_ordinary_transaction(
+                false,
+                make_message(
+                    IntMsgInfo {
+                        src: STUB_ADDR.into(),
+                        dst: STUB_ADDR.into(),
+                        value: CurrencyCollection::new(1_000_000_000),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                ),
+                None,
+            )?;
+            let action_phase = info.action_phase.unwrap();
+
+            if should_succeed {
+                assert!(!info.aborted);
+                assert!(action_phase.success);
+                assert_eq!(action_phase.messages_created, 1);
+                let message = state.out_msgs.last().unwrap().load()?;
+                let MsgInfo::Int(info) = message.info else {
+                    panic!("expected an internal message");
+                };
+                assert_eq!(info.value.other, expected_other);
+            } else {
+                assert!(info.aborted);
+                assert!(!action_phase.success);
+                assert_eq!(action_phase.result_code, 44);
+                assert_eq!(action_phase.messages_created, 0);
+                assert!(state.out_msgs.is_empty());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_send_rejects_shared_zero_currency_dict() -> Result<()> {
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        for depth in [16, 20, 24] {
+            let other = ExtraCurrencyCollection::from(Dict::from_raw(Some(shared_dict_root(
+                32, depth, &VarUint248::new(0),
+            )?)));
+            let out_msg: Lazy<OwnedRelaxedMessage> = Lazy::new(&OwnedRelaxedMessage {
+                info: RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection { tokens: Tokens::ZERO, other },
+                    ..Default::default()
+                }.into(),
+                init: None,
+                body: Cell::empty_cell().into(),
+                layout: None,
+            })?;
+            let actions = CellBuilder::build_from((
+                Cell::default(),
+                OutAction::SendMsg { mode: SendMsgFlags::PAY_FEE_SEPARATELY, out_msg },
+            ))?;
+            let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
+            let mut code = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
+            code.store_reference(actions)?;
+            let mut state = ExecutorState::new_active(
+                &params, &config, &STUB_ADDR, Tokens::new(1_000_000_000),
+                Cell::empty_cell(), Boc::encode(code.build()?),
+            );
+            let started = std::time::Instant::now();
+            let info = state.run_ordinary_transaction(false, make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection::new(1_000_000_000),
+                    ..Default::default()
+                }, None, None,
+            ), None)?;
+            eprintln!("shared zero currencies depth={depth}: {:?}", started.elapsed());
+            let action = info.action_phase.expect("action phase");
+            assert!(!action.success);
+            assert_eq!(action.result_code, 44);
+            assert!(state.out_msgs.is_empty());
+        }
         Ok(())
     }
 

@@ -1313,7 +1313,7 @@ fn update_total_msg_stat(
 
 fn check_extra_balance(value: &ExtraCurrencyCollection, limit: usize) -> bool {
     for (i, entry) in value.as_dict().iter().enumerate() {
-        if i > limit || entry.is_err() {
+        if i >= limit || entry.is_err() {
             return false;
         }
     }
@@ -1326,7 +1326,7 @@ fn normalize_extra_balance(
 ) -> Result<ExtraCurrencyCollection, BalanceExtraError> {
     let mut result = value.clone();
     for (i, entry) in value.as_dict().iter().enumerate() {
-        if i > limit {
+        if i >= limit {
             return Err(BalanceExtraError::OutOfLimit);
         }
         let (currency_id, other) = entry.map_err(BalanceExtraError::InvalidDict)?;
@@ -2112,6 +2112,128 @@ mod tests {
             state.balance.other,
             prev_balance.other.checked_sub(&sent_value.other)?
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn strict_send_enforces_extra_currency_count_limit() -> Result<()> {
+        struct TestCase {
+            entries: Vec<(u32, VarUint248)>,
+            expected_entries: Vec<(u32, VarUint248)>,
+            should_succeed: bool,
+        }
+
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        let account_other: ExtraCurrencyCollection = BTreeMap::from_iter([
+            (1u32, VarUint248::new(1000)),
+            (2u32, VarUint248::new(1000)),
+            (3u32, VarUint248::new(1000)),
+        ])
+        .try_into()?;
+
+        for TestCase {
+            entries,
+            expected_entries,
+            should_succeed,
+        } in [
+            TestCase {
+                entries: vec![],
+                expected_entries: vec![],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10))],
+                expected_entries: vec![(1, VarUint248::new(10))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                expected_entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(30)),
+                ],
+                expected_entries: vec![],
+                should_succeed: false,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(0))],
+                expected_entries: vec![(1, VarUint248::new(10))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(0)),
+                ],
+                expected_entries: vec![],
+                should_succeed: false,
+            },
+        ] {
+            let mut state = ExecutorState::new_uninit(
+                &params,
+                &config,
+                &STUB_ADDR,
+                CurrencyCollection {
+                    tokens: OK_BALANCE,
+                    other: account_other.clone(),
+                },
+            );
+            let compute_phase = stub_compute_phase(OK_GAS);
+            let actions = make_action_list([OutAction::SendMsg {
+                mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                out_msg: make_relaxed_message(
+                    RelaxedIntMsgInfo {
+                        dst: STUB_ADDR.into(),
+                        value: CurrencyCollection {
+                            tokens: Tokens::ZERO,
+                            other: BTreeMap::from_iter(entries).try_into()?,
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                ),
+            }]);
+
+            let result = state.action_phase(ActionPhaseContext {
+                received_message: None,
+                original_balance: original_balance(&state, &compute_phase),
+                new_state: StateInit::default(),
+                actions,
+                compute_phase: &compute_phase,
+                inspector: None,
+            })?;
+
+            if should_succeed {
+                assert!(result.action_phase.success);
+                assert_eq!(result.action_phase.messages_created, 1);
+                let message = state.out_msgs.last().unwrap().load()?;
+                let MsgInfo::Int(info) = message.info else {
+                    panic!("expected an internal message");
+                };
+                assert_eq!(
+                    info.value.other,
+                    BTreeMap::from_iter(expected_entries).try_into()?
+                );
+            } else {
+                assert!(!result.action_phase.success);
+                assert_eq!(
+                    result.action_phase.result_code,
+                    ResultCode::TooManyExtraCurrencies as i32
+                );
+                assert_eq!(result.action_phase.messages_created, 0);
+                assert!(state.out_msgs.is_empty());
+            }
+        }
 
         Ok(())
     }

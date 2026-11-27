@@ -800,6 +800,33 @@ mod tests {
 
     use super::*;
 
+    pub fn shared_dict_root<V: tycho_types::cell::Store>(
+        key_bits: u16,
+        depth: u16,
+        value: &V,
+    ) -> std::result::Result<Cell, tycho_types::error::Error> {
+        assert!(depth <= key_bits);
+        let remaining = key_bits - depth;
+        let mut leaf = CellBuilder::new();
+        // hml_same$11 with a zero suffix.
+        leaf.store_bit_one()?;
+        leaf.store_bit_one()?;
+        leaf.store_bit_zero()?;
+        leaf.store_uint(remaining as u64, (16 - remaining.leading_zeros()) as u16)?;
+        value.store_into(&mut leaf, Cell::empty_context())?;
+        let mut root = leaf.build()?;
+        for _ in 0..depth {
+            let mut fork = CellBuilder::new();
+            // hml_short$0 with an empty label, then two shared children.
+            fork.store_bit_zero()?;
+            fork.store_bit_zero()?;
+            fork.store_reference(root.clone())?;
+            fork.store_reference(root)?;
+            root = fork.build()?;
+        }
+        Ok(root)
+    }
+
     pub fn make_default_config() -> Rc<ParsedConfig> {
         thread_local! {
             pub static PARSED_CONFIG: Rc<ParsedConfig> = make_custom_config(|_| Ok(()));
