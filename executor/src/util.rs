@@ -234,6 +234,11 @@ pub fn check_rewrite_dst_addr(
             can_rewrite = addr.address_len.into_inner() == STD_ADDR_LEN
                 && STD_WORKCHAINS.contains(&addr.workchain);
 
+            // The receive phase cannot handle an addr_var destination.
+            if !can_rewrite {
+                return false;
+            }
+
             addr.workchain
         }
     };
@@ -256,9 +261,9 @@ pub fn check_rewrite_dst_addr(
             (WorkchainFormat::Basic(_), IntAddr::Var(_)) if can_rewrite => {}
             // `addr_std` can be used for extended workchains if the length is ok.
             (WorkchainFormat::Extended(f), IntAddr::Std(_)) if f.check_addr_len(STD_ADDR_LEN) => {}
-            // `addr_var` can be used for extended workchains if the length is ok.
-            (WorkchainFormat::Extended(f), IntAddr::Var(a))
-                if f.check_addr_len(a.address_len.into_inner()) => {}
+            // A rewritable variable address has the same canonical form.
+            (WorkchainFormat::Extended(f), IntAddr::Var(_))
+                if can_rewrite && f.check_addr_len(STD_ADDR_LEN) => {}
             // All other combinations are invalid.
             _ => return false,
         }
@@ -391,6 +396,73 @@ pub const fn shift_ceil_price(value: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
+
+    use tycho_types::models::{VarAddr, WorkchainFormatBasic, WorkchainFormatExtended};
+    use tycho_types::num::{Uint9, Uint12};
+
+    #[test]
+    fn variable_address_must_be_rewritable() {
+        let mut short = IntAddr::Var(VarAddr {
+            anycast: None,
+            address_len: Uint9::new(80),
+            workchain: -1,
+            address: vec![0; 10],
+        });
+        assert!(!check_rewrite_dst_addr(&HashMap::default(), &mut short));
+
+        let mut full = IntAddr::Var(VarAddr {
+            anycast: None,
+            address_len: Uint9::new(256),
+            workchain: -1,
+            address: vec![0; 32],
+        });
+        assert!(check_rewrite_dst_addr(&HashMap::default(), &mut full));
+        assert!(matches!(full, IntAddr::Std(_)));
+
+        let basic = WorkchainDescription {
+            enabled_since: 0,
+            actual_min_split: 0,
+            min_split: 0,
+            max_split: 0,
+            active: true,
+            accept_msgs: true,
+            zerostate_root_hash: HashBytes::ZERO,
+            zerostate_file_hash: HashBytes::ZERO,
+            version: 0,
+            format: WorkchainFormat::Basic(WorkchainFormatBasic {
+                vm_version: 0,
+                vm_mode: 0,
+            }),
+        };
+        let mut workchains = HashMap::default();
+        workchains.insert(0, basic.clone());
+        let mut short = IntAddr::Var(VarAddr {
+            anycast: None,
+            address_len: Uint9::new(80),
+            workchain: 0,
+            address: vec![0; 10],
+        });
+        assert!(!check_rewrite_dst_addr(&workchains, &mut short));
+
+        workchains.insert(0, WorkchainDescription {
+            format: WorkchainFormat::Extended(WorkchainFormatExtended {
+                min_addr_len: Uint12::new(256),
+                max_addr_len: Uint12::new(256),
+                addr_len_step: Uint12::new(0),
+                workchain_type_id: NonZeroU32::new(1).unwrap(),
+            }),
+            ..basic
+        });
+        let mut full = IntAddr::Var(VarAddr {
+            anycast: None,
+            address_len: Uint9::new(256),
+            workchain: 0,
+            address: vec![0; 32],
+        });
+        assert!(check_rewrite_dst_addr(&workchains, &mut full));
+        assert!(matches!(full, IntAddr::Std(_)));
+    }
 
     #[test]
     fn miri_check() {

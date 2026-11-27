@@ -1884,6 +1884,99 @@ mod tests {
     }
 
     #[test]
+    fn send_message_rejects_unrewritable_masterchain_var_address() -> Result<()> {
+        for source in [STUB_ADDR, StdAddr::new(-1, HashBytes::ZERO)] {
+            for anycast in [false, true] {
+                for ignore_error in [false, true] {
+                    let params = make_default_params();
+                    let config = make_default_config();
+                    let mut state = ExecutorState::new_uninit(&params, &config, &source, OK_BALANCE);
+                    let compute_phase = stub_compute_phase(OK_GAS);
+                    let dst = VarAddr {
+                        anycast: anycast.then(|| Box::new(Anycast {
+                            depth: tycho_types::num::SplitDepth::MIN,
+                            rewrite_prefix: vec![0],
+                        })),
+                        address_len: Uint9::new(8),
+                        workchain: -1,
+                        address: vec![0],
+                    };
+                    let actions = make_action_list([OutAction::SendMsg {
+                        mode: if ignore_error { SendMsgFlags::IGNORE_ERROR } else { SendMsgFlags::empty() },
+                        out_msg: make_relaxed_message(
+                            RelaxedIntMsgInfo {
+                                dst: dst.into(),
+                                value: Tokens::new(100_000_000).into(),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        ),
+                    }]);
+                    let result = state.action_phase(ActionPhaseContext {
+                        received_message: None,
+                        original_balance: original_balance(&state, &compute_phase),
+                        new_state: StateInit::default(),
+                        actions,
+                        compute_phase: &compute_phase,
+                        inspector: None,
+                    })?;
+                    assert_eq!(result.action_phase.success, ignore_error, "source={source:?}, anycast={anycast}");
+                    if !ignore_error {
+                        assert_eq!(result.action_phase.result_code, ResultCode::InvalidDstAddr as i32);
+                    }
+                    assert_eq!(result.action_phase.messages_created, 0);
+                    assert_eq!(state.out_msgs.len(), 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_rewrites_masterchain_var_address() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let address = HashBytes([0x42; 32]);
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::empty(),
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: VarAddr {
+                        anycast: None,
+                        address_len: Uint9::new(256),
+                        workchain: -1,
+                        address: address.0.to_vec(),
+                    }
+                    .into(),
+                    value: Tokens::new(100_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+        assert!(result.action_phase.success);
+        assert_eq!(result.action_phase.messages_created, 1);
+        let message = state.out_msgs[0].load()?;
+        let MsgInfo::Int(info) = message.info else {
+            panic!("expected an internal message");
+        };
+        assert_eq!(info.dst, IntAddr::Std(StdAddr::new(-1, address)));
+        Ok(())
+    }
+
+    #[test]
     fn send_message_ignores_logical_time_overflow_without_output() -> Result<()> {
         let params = make_default_params();
         let config = make_default_config();
@@ -2897,6 +2990,13 @@ mod tests {
                 anycast: None,
                 address_len: Uint9::new(80),
                 workchain: 0,
+                address: vec![0; 10],
+            }),
+            // Masterchain addr_var cannot be delivered unless it is rewritten.
+            IntAddr::Var(VarAddr {
+                anycast: None,
+                address_len: Uint9::new(80),
+                workchain: -1,
                 address: vec![0; 10],
             }),
         ];
