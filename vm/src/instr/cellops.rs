@@ -907,9 +907,9 @@ impl CellOps {
     #[op(code = "d71$0xxx", fmt = "PLDUZ {x}", args(x = ((args & 7) + 1) << 5))]
     fn exec_preload_uint_fixed_0e(st: &mut VmState, x: u32) -> VmResult<i32> {
         let stack = SafeRc::make_mut(&mut st.stack);
-        let mut cs = ok!(stack.pop_cs());
+        let cs = ok!(stack.pop_cs());
 
-        let (int, range) = {
+        let int = {
             let mut slice = cs.apply();
 
             let ld_bits = std::cmp::min(slice.size_bits(), x as _);
@@ -948,10 +948,9 @@ impl CellOps {
                 _ => None,
             };
 
-            (int, slice.range())
+            int
         };
 
-        SafeRc::make_mut(&mut cs).set_range(range);
         ok!(stack.push_raw(cs));
 
         ok!(match int {
@@ -2521,6 +2520,28 @@ mod tests {
         let _i = extract_int(&slice, 200);
         assert_run_vm!("PLDUX", [slice slice.clone(), int 210] => [int 0], exit_code: 9);
         assert_run_vm!("PLDUXQ", [slice slice.clone(), int 210] => [int 0]);
+    }
+
+    #[test]
+    fn preload_uint_zero_padded_keeps_slice() {
+        let slice = make_uint_cell_slice(0xff, 8);
+        for (opcode, value) in [
+            (0xd710u16, BigInt::from(0xffu64) << 24),
+            (0xd717u16, BigInt::from(0xffu64) << 248),
+        ] {
+            let mut code = CellBuilder::new();
+            code.store_u16(opcode).unwrap();
+            let mut vm = VmState::builder()
+                .with_code(code.build().unwrap())
+                .with_stack(tuple![slice slice.clone()])
+                .with_gas(crate::gas::GasParams::getter())
+                .build();
+            assert_eq!(!vm.run(), 0);
+            crate::tests::compare_stack(
+                &vm.stack.items,
+                &tuple![slice slice.clone(), int value],
+            );
+        }
     }
 
     #[test]
