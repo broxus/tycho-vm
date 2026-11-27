@@ -790,6 +790,63 @@ mod tests {
     }
 
     #[test]
+    fn freeze_account_commits_only_frozen_storage() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let code = Boc::decode(tvmasm!(
+            "NEWC INT 123 STUR 32 ENDC POP c4 ACCEPT"
+        ))?;
+        let original = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(Account {
+                address: STUB_ADDR.into(),
+                storage_stat: StorageInfo {
+                    used: StorageUsed {
+                        bits: VarUint56::new(128),
+                        cells: VarUint56::new(1),
+                    },
+                    last_paid: params.block_unixtime - 1000,
+                    due_payment: Some(Tokens::new(2 * config.gas_prices.freeze_due_limit as u128)),
+                    ..Default::default()
+                },
+                last_trans_lt: 1001,
+                balance: CurrencyCollection::ZERO,
+                state: AccountState::Active(StateInit {
+                    code: Some(code),
+                    data: Some(CellBuilder::build_from(u32::MIN)?),
+                    ..Default::default()
+                }),
+            })))?,
+            last_trans_hash: HashBytes([0x11; 32]),
+            last_trans_lt: 1000,
+        };
+        let message = make_message(
+            IntMsgInfo {
+                src: STUB_ADDR.into(),
+                dst: STUB_ADDR.into(),
+                value: CurrencyCollection::new(1_000_000),
+                bounce: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let output = Executor::new(&params, config.as_ref())
+            .begin_ordinary(&STUB_ADDR, false, message, &original)?
+            .commit()?;
+        let account = output.new_state.load_account()?.expect("frozen account");
+        assert!(matches!(account.state, AccountState::Frozen(_)));
+        let mut storage = CellBuilder::new();
+        storage.store_u64(account.last_trans_lt)?;
+        account.balance.store_into(&mut storage, Cell::empty_context())?;
+        account.state.store_into(&mut storage, Cell::empty_context())?;
+        assert_eq!(account.storage_stat.used, StorageUsed {
+            bits: VarUint56::new(storage.size_bits() as u64),
+            cells: VarUint56::new(1),
+        });
+        Ok(())
+    }
+
+    #[test]
     fn deleted_account_removes_public_libs() -> Result<()> {
         let params = make_default_params();
         let config = make_default_config();

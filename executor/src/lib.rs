@@ -505,6 +505,10 @@ impl<'a, 's> UncommittedTransaction<'a, 's> {
                 // state:AccountState
                 state.store_into(&mut account_storage, Cell::empty_context())?;
 
+                if !matches!(state, AccountState::Active(_)) {
+                    self.exec.cached_storage_stat = None;
+                }
+
                 // Update storage info.
                 self.exec.storage_stat.used = compute_storage_used(
                     prev_account_storage,
@@ -695,6 +699,11 @@ fn compute_storage_used(
         }
     }
 
+    // Without child references, previously cached cells cannot belong to this storage.
+    if new_storage.size_refs() == 0 {
+        *cache = None;
+    }
+
     // Init cache.
     let cache = cache.get_or_insert_with(OwnedExtStorageStat::unlimited);
     cache.set_unlimited();
@@ -826,6 +835,26 @@ mod tests {
             root = fork.build()?;
         }
         Ok(root)
+    }
+
+    #[test]
+    fn frozen_storage_excludes_cached_active_cells() {
+        let code = CellBuilder::build_from(123u32).unwrap();
+        let mut cache = Some(OwnedExtStorageStat::unlimited());
+        cache.as_mut().unwrap().add_cell(code);
+
+        let mut storage = CellBuilder::new();
+        storage.store_u64(1).unwrap();
+        CurrencyCollection::ZERO
+            .store_into(&mut storage, Cell::empty_context())
+            .unwrap();
+        AccountState::Frozen(HashBytes::ZERO)
+            .store_into(&mut storage, Cell::empty_context())
+            .unwrap();
+
+        let expected = compute_storage_used(None, storage.as_full_slice(), &mut None, true).unwrap();
+        let actual = compute_storage_used(None, storage.as_full_slice(), &mut cache, true).unwrap();
+        assert_eq!(actual, expected);
     }
 
     pub fn make_default_config() -> Rc<ParsedConfig> {
