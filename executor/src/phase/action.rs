@@ -902,7 +902,7 @@ impl ExecutorState<'_> {
             ctx.need_bounce_on_fail = true;
         }
 
-        if mode.contains(INVALID_MODE) {
+        if mode.bits() & !ChangeLibraryMode::all().bits() != 0 || mode.contains(INVALID_MODE) {
             return Err(ActionFailed);
         }
 
@@ -3503,6 +3503,36 @@ mod tests {
             assert_eq!(state.balance, prev_balance);
             assert_eq!(inspector.public_libs_diff, diff);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn change_library_rejects_unknown_mode_bits() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_active(
+            &params, &config, &STUB_ADDR, OK_BALANCE,
+            Cell::empty_cell(), tvmasm!("ACCEPT"),
+        );
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let original_balance = original_balance(&state, &compute_phase);
+        let AccountState::Active(new_state) = state.state.clone() else {
+            unreachable!()
+        };
+        let action = OutAction::ChangeLibrary {
+            mode: ChangeLibraryMode::from_bits_retain(4),
+            lib: LibRef::Hash(HashBytes::ZERO),
+        };
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance,
+            new_state,
+            actions: make_action_list([action]),
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+        assert!(!result.action_phase.success);
+        assert_eq!(result.action_phase.result_code, ResultCode::ActionInvalid as i32);
         Ok(())
     }
 }
