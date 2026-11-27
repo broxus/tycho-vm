@@ -169,6 +169,11 @@ impl ExecutorState<'_> {
             );
         }
 
+        // Credit or a failed bounce may leave value after storage marked the account deleted.
+        if self.end_status == AccountStatus::NotExists && !self.balance.is_zero() {
+            self.end_status = AccountStatus::Uninit;
+        }
+
         // Build transaction info.
         Ok(OrdinaryTxInfo {
             credit_first: !msg.bounce_enabled,
@@ -237,8 +242,8 @@ mod tests {
     use tycho_types::num::{VarUint56, VarUint248};
 
     use super::*;
-    use crate::tests::{make_default_config, make_default_params, make_message, shared_dict_root};
-    use crate::{Executor, PublicLibraryChange};
+    use crate::tests::{make_custom_config, make_default_config, make_default_params, make_message, shared_dict_root};
+    use crate::{Executor, ParsedConfig, PublicLibraryChange};
 
     const STUB_ADDR: StdAddr = StdAddr::new(0, HashBytes::ZERO);
     const MASTERCHAIN_ADDR: StdAddr = StdAddr::new(-1, HashBytes::ZERO);
@@ -331,6 +336,149 @@ mod tests {
             last_trans_hash: HashBytes([0x11; 32]),
             last_trans_lt: 1000,
         }
+    }
+
+    #[test]
+    fn bounce_no_funds_preserves_credited_balance() -> Result<()> {
+        let config = make_default_config();
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+        let other: ExtraCurrencyCollection =
+            BTreeMap::from_iter([(1u32, VarUint248::new(123_456_789))]).try_into()?;
+
+        for params in [
+            make_default_params(),
+            crate::ExecutorParams {
+                disable_delete_frozen_accounts: true,
+                charge_action_fees_on_fail: true,
+                strict_extra_currency: true,
+                ..make_default_params()
+            },
+        ] {
+            let message = make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection {
+                        tokens: Tokens::new(1),
+                        other: other.clone(),
+                    },
+                    bounce: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&STUB_ADDR, false, message, &original)?
+                .commit()?;
+            let tx = output.transaction.load()?;
+            let TxInfo::Ordinary(info) = tx.load_info()? else {
+                panic!("expected ordinary transaction");
+            };
+            assert!(matches!(info.bounce_phase, Some(tycho_types::models::BouncePhase::NoFunds(_))));
+            assert_eq!(tx.end_status, AccountStatus::Uninit);
+            assert!(!info.destroyed);
+            assert_eq!(output.new_state_meta.balance.tokens, Tokens::new(1));
+            assert_eq!(output.new_state_meta.balance.other, other);
+            assert!(output.new_state_meta.exists);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_account_bounce_and_nonbounce_controls() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+
+        for (bounce, value) in [(true, 1_000_000_000), (false, 1)] {
+            let message = make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection::new(value),
+                    bounce,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&STUB_ADDR, false, message, &original)?
+                .commit()?;
+            let tx = output.transaction.load()?;
+            let TxInfo::Ordinary(info) = tx.load_info()? else {
+                panic!("expected ordinary transaction");
+            };
+            if bounce {
+                assert!(matches!(info.bounce_phase, Some(tycho_types::models::BouncePhase::Executed(_))));
+                assert!(!output.new_state_meta.exists);
+                assert_eq!(tx.end_status, AccountStatus::NotExists);
+            } else {
+                assert!(info.bounce_phase.is_none());
+                assert!(!output.new_state_meta.exists);
+            }
+            assert!(!info.destroyed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_bounce_keeps_credited_balance() -> Result<()> {
+        let params = make_default_params();
+        let config = make_custom_config(|config| {
+            let mut limits = ParsedConfig::DEFAULT_SIZE_LIMITS_CONFIG;
+            limits.max_msg_cells = 0;
+            config.params.set_size_limits(&limits)?;
+            Ok(())
+        });
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+        let other: ExtraCurrencyCollection =
+            BTreeMap::from_iter([(1u32, VarUint248::new(123_456_789))]).try_into()?;
+        let message = make_message(
+            IntMsgInfo {
+                src: STUB_ADDR.into(),
+                dst: STUB_ADDR.into(),
+                value: CurrencyCollection {
+                    tokens: Tokens::new(1_000_000_000),
+                    other: other.clone(),
+                },
+                bounce: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let output = Executor::new(&params, config.as_ref())
+            .begin_ordinary(&STUB_ADDR, false, message, &original)?
+            .commit()?;
+        let tx = output.transaction.load()?;
+        let TxInfo::Ordinary(info) = tx.load_info()? else {
+            panic!("expected ordinary transaction");
+        };
+        let Some(tycho_types::models::BouncePhase::NoFunds(phase)) = info.bounce_phase else {
+            panic!("expected oversized NoFunds bounce");
+        };
+        assert_eq!(phase.req_fwd_fees, Tokens::MAX);
+        assert_eq!(tx.end_status, AccountStatus::Uninit);
+        assert!(output.new_state_meta.exists);
+        assert_eq!(output.new_state_meta.balance.other, other);
+        Ok(())
     }
 
     #[test]

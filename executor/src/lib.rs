@@ -574,7 +574,8 @@ impl<'a, 's> UncommittedTransaction<'a, 's> {
     fn build_account_state(&self) -> Result<Option<AccountState>> {
         Ok(match self.exec.end_status {
             // Account was deleted.
-            AccountStatus::NotExists => None,
+            AccountStatus::NotExists if self.exec.balance.is_zero() => None,
+            AccountStatus::NotExists => Some(AccountState::Uninit),
             // Uninit account with zero balance is also treated as deleted.
             AccountStatus::Uninit if self.exec.balance.is_zero() => None,
             // Uninit account stays the same.
