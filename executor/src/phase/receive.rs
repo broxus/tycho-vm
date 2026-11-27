@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tycho_types::models::{CurrencyCollection, IntAddr, MsgInfo, StateInit};
 use tycho_types::num::Tokens;
 use tycho_types::prelude::*;
@@ -43,8 +43,15 @@ impl ExecutorState<'_> {
 
                 // Adjust LT range.
                 if info.created_lt >= self.start_lt {
-                    self.start_lt = info.created_lt + 1;
-                    self.end_lt = self.start_lt + 1;
+                    let start_lt = info
+                        .created_lt
+                        .checked_add(1)
+                        .context("inbound message logical time overflow")?;
+                    let end_lt = start_lt
+                        .checked_add(1)
+                        .context("transaction logical time overflow")?;
+                    self.start_lt = start_lt;
+                    self.end_lt = end_lt;
                 }
             }
             // Handle external (in) message.
@@ -502,6 +509,30 @@ mod tests {
             .credit_phase(&received)
             .inspect_err(|e| println!("{e}"))
             .unwrap_err();
+    }
+
+    #[test]
+    fn receive_rejects_logical_time_overflow_without_partial_update() {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_non_existent(&params, &config, &STUB_ADDR);
+        let previous_range = (state.start_lt, state.end_lt);
+
+        let result = state.receive_in_msg(make_message(
+            IntMsgInfo {
+                dst: STUB_ADDR.into(),
+                created_lt: u64::MAX - 1,
+                ..Default::default()
+            },
+            None,
+            None,
+        ));
+
+        assert!(
+            result.is_err(),
+            "an unrepresentable LT range must be rejected"
+        );
+        assert_eq!((state.start_lt, state.end_lt), previous_range);
     }
 
     #[test]

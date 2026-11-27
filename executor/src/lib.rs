@@ -201,6 +201,10 @@ impl<'a> Executor<'a> {
             }
         };
 
+        let end_lt = start_lt
+            .checked_add(1)
+            .context("transaction logical time overflow")?;
+
         let mut is_marks_authority = false;
         let mut is_suspended_by_marks = false;
         if self.params.authority_marks_enabled
@@ -224,7 +228,7 @@ impl<'a> Executor<'a> {
             orig_status,
             end_status,
             start_lt,
-            end_lt: start_lt + 1,
+            end_lt,
             out_msgs: Vec::new(),
             total_fees: Tokens::ZERO,
             burned: Tokens::ZERO,
@@ -835,6 +839,25 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn begin_rejects_logical_time_overflow() {
+        let params = make_default_params();
+        let config = make_default_config();
+        let address = StdAddr::new(0, HashBytes::ZERO);
+
+        let control = Executor::new(&params, &config)
+            .with_min_lt(u64::MAX - 1)
+            .begin(&address, None)
+            .unwrap();
+        assert_eq!(control.start_lt, u64::MAX - 1);
+        assert_eq!(control.end_lt, u64::MAX);
+
+        let result = Executor::new(&params, &config)
+            .with_min_lt(u64::MAX)
+            .begin(&address, None);
+        assert!(result.is_err(), "terminal logical time must be rejected");
     }
 
     pub fn make_message(

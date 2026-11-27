@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tycho_types::cell::{Cell, CellBuilder, CellFamily, Lazy, Store};
 use tycho_types::models::{
     BouncePhase, BounceReason, ExecutedBouncePhase, MsgInfo, NewBounceBody,
@@ -175,6 +175,11 @@ impl ExecutorState<'_> {
             }
         };
 
+        let next_end_lt = self
+            .end_lt
+            .checked_add(1)
+            .context("bounced message logical time overflow")?;
+
         // Take message balance back from the account balance.
         self.balance.try_sub_assign(&msg_value)?;
 
@@ -216,7 +221,7 @@ impl ExecutorState<'_> {
 
         // Add message to output.
         self.out_msgs.push(msg);
-        self.end_lt += 1;
+        self.end_lt = next_end_lt;
 
         // Done
         Ok(BouncePhase::Executed(ExecutedBouncePhase {
@@ -357,6 +362,94 @@ mod tests {
 
         // End LT must increase.
         assert_eq!(state.end_lt, prev_start_lt + 1000 + 3);
+    }
+
+    #[test]
+    fn bounce_rejects_logical_time_overflow_without_output() {
+        let params = make_default_params();
+        let config = make_default_config();
+        let src_addr = StdAddr::new(0, HashBytes([0; 32]));
+        let dst_addr = StdAddr::new(0, HashBytes([1; 32]));
+        let mut state =
+            ExecutorState::new_uninit(&params, &config, &dst_addr, Tokens::new(1_000_000_000));
+
+        let received_msg = state
+            .receive_in_msg(make_message(
+                IntMsgInfo {
+                    src: src_addr.into(),
+                    dst: dst_addr.into(),
+                    value: Tokens::new(1_000_000_000).into(),
+                    bounce: true,
+                    created_lt: 1000,
+                    ..Default::default()
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+
+        state.end_lt = u64::MAX;
+        let previous_balance = state.balance.clone();
+        let previous_total_fees = state.total_fees;
+
+        let result = state.bounce_phase(BouncePhaseContext {
+            gas_fees: Tokens::ZERO,
+            action_fine: Tokens::ZERO,
+            received_message: &received_msg,
+            reason: BounceReason::ComputePhaseSkipped(ComputePhaseSkipReason::NoState),
+            compute_phase_info: None,
+        });
+
+        assert!(result.is_err(), "a wrapped bounce LT must not be produced");
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
+        assert_eq!(state.total_fees, previous_total_fees);
+    }
+
+    #[test]
+    fn bounce_preserves_no_funds_at_terminal_logical_time() {
+        let params = make_default_params();
+        let config = make_default_config();
+        let src_addr = StdAddr::new(0, HashBytes([0; 32]));
+        let dst_addr = StdAddr::new(0, HashBytes([1; 32]));
+        let mut state =
+            ExecutorState::new_uninit(&params, &config, &dst_addr, Tokens::new(1_000_000_001));
+
+        let received_msg = state
+            .receive_in_msg(make_message(
+                IntMsgInfo {
+                    src: src_addr.into(),
+                    dst: dst_addr.into(),
+                    value: Tokens::new(1).into(),
+                    bounce: true,
+                    created_lt: 1000,
+                    ..Default::default()
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+
+        state.end_lt = u64::MAX;
+        let previous_balance = state.balance.clone();
+        let previous_total_fees = state.total_fees;
+
+        let result = state
+            .bounce_phase(BouncePhaseContext {
+                gas_fees: Tokens::ZERO,
+                action_fine: Tokens::ZERO,
+                received_message: &received_msg,
+                reason: BounceReason::ComputePhaseSkipped(ComputePhaseSkipReason::NoState),
+                compute_phase_info: None,
+            })
+            .unwrap();
+
+        assert!(matches!(result, BouncePhase::NoFunds(_)));
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
+        assert_eq!(state.total_fees, previous_total_fees);
     }
 
     #[test]

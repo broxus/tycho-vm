@@ -445,6 +445,10 @@ impl ExecutorState<'_> {
             return check_skip_invalid(ResultCode::ActionInvalid, ctx);
         }
 
+        let Some(next_end_lt) = ctx.end_lt.checked_add(1) else {
+            return check_skip_invalid(ResultCode::ActionInvalid, ctx);
+        };
+
         // Output message must be an ordinary cell.
         if out_msg.is_exotic() {
             return Err(ActionFailed);
@@ -760,7 +764,7 @@ impl ExecutorState<'_> {
         );
 
         ctx.action_phase.messages_created += 1;
-        ctx.end_lt += 1;
+        ctx.end_lt = next_end_lt;
 
         ctx.out_msgs.push(msg);
 
@@ -1833,6 +1837,89 @@ mod tests {
         assert_eq!(state.balance.other, prev_balance.other);
         assert_eq!(state.balance.tokens, prev_balance.tokens - msg_value);
 
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_rejects_logical_time_overflow_without_output() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        state.end_lt = u64::MAX;
+
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let previous_balance = state.balance.clone();
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::empty(),
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: Tokens::new(500_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+
+        assert!(!result.action_phase.success);
+        assert_eq!(
+            result.action_phase.result_code,
+            ResultCode::ActionInvalid as i32
+        );
+        assert_eq!(result.action_phase.messages_created, 0);
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_ignores_logical_time_overflow_without_output() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        state.end_lt = u64::MAX;
+
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let previous_balance = state.balance.clone();
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::IGNORE_ERROR,
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: Tokens::new(500_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+
+        assert!(result.action_phase.success);
+        assert_eq!(result.action_phase.skipped_actions, 1);
+        assert_eq!(result.action_phase.messages_created, 0);
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
         Ok(())
     }
 
