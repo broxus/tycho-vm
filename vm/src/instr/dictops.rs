@@ -219,7 +219,7 @@ impl DictOps {
         if mode == SetMode::Set {
             result?;
         } else {
-            ok!(stack.push_bool(result.unwrap_or_default()));
+            ok!(stack.push_bool(result?));
         }
         Ok(0)
     }
@@ -955,6 +955,13 @@ pub mod tests {
 
     use self::dict::{Dict, DictKey};
     use super::*;
+
+    #[test]
+    fn dict_add_propagates_insert_error() {
+        let mut value = CellBuilder::new();
+        value.store_zeros(1023).unwrap();
+        assert_run_vm!("DICTUADDB", [builder value, int 0, null, int 8] => [int 0], exit_code: 8);
+    }
 
     #[test]
     fn unsigned_dict_set_rejects_negative_key() {
