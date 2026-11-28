@@ -449,7 +449,6 @@ impl Stack {
 
     pub fn reverse_range(&mut self, offset: usize, n: usize) -> VmResult<()> {
         let depth = self.depth();
-        vm_ensure!(offset < depth, StackUnderflow(offset));
         vm_ensure!(offset + n <= depth, StackUnderflow(offset + n));
         self.items[depth - offset - n..depth - offset].reverse();
         Ok(())

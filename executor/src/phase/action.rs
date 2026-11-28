@@ -445,6 +445,10 @@ impl ExecutorState<'_> {
             return check_skip_invalid(ResultCode::ActionInvalid, ctx);
         }
 
+        let Some(next_end_lt) = ctx.end_lt.checked_add(1) else {
+            return check_skip_invalid(ResultCode::ActionInvalid, ctx);
+        };
+
         // Output message must be an ordinary cell.
         if out_msg.is_exotic() {
             return Err(ActionFailed);
@@ -760,7 +764,7 @@ impl ExecutorState<'_> {
         );
 
         ctx.action_phase.messages_created += 1;
-        ctx.end_lt += 1;
+        ctx.end_lt = next_end_lt;
 
         ctx.out_msgs.push(msg);
 
@@ -898,7 +902,7 @@ impl ExecutorState<'_> {
             ctx.need_bounce_on_fail = true;
         }
 
-        if mode.contains(INVALID_MODE) {
+        if mode.bits() & !ChangeLibraryMode::all().bits() != 0 || mode.contains(INVALID_MODE) {
             return Err(ActionFailed);
         }
 
@@ -1309,7 +1313,7 @@ fn update_total_msg_stat(
 
 fn check_extra_balance(value: &ExtraCurrencyCollection, limit: usize) -> bool {
     for (i, entry) in value.as_dict().iter().enumerate() {
-        if i > limit || entry.is_err() {
+        if i >= limit || entry.is_err() {
             return false;
         }
     }
@@ -1322,7 +1326,7 @@ fn normalize_extra_balance(
 ) -> Result<ExtraCurrencyCollection, BalanceExtraError> {
     let mut result = value.clone();
     for (i, entry) in value.as_dict().iter().enumerate() {
-        if i > limit {
+        if i >= limit {
             return Err(BalanceExtraError::OutOfLimit);
         }
         let (currency_id, other) = entry.map_err(BalanceExtraError::InvalidDict)?;
@@ -1837,6 +1841,182 @@ mod tests {
     }
 
     #[test]
+    fn send_message_rejects_logical_time_overflow_without_output() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        state.end_lt = u64::MAX;
+
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let previous_balance = state.balance.clone();
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::empty(),
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: Tokens::new(500_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+
+        assert!(!result.action_phase.success);
+        assert_eq!(
+            result.action_phase.result_code,
+            ResultCode::ActionInvalid as i32
+        );
+        assert_eq!(result.action_phase.messages_created, 0);
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_rejects_unrewritable_masterchain_var_address() -> Result<()> {
+        for source in [STUB_ADDR, StdAddr::new(-1, HashBytes::ZERO)] {
+            for anycast in [false, true] {
+                for ignore_error in [false, true] {
+                    let params = make_default_params();
+                    let config = make_default_config();
+                    let mut state = ExecutorState::new_uninit(&params, &config, &source, OK_BALANCE);
+                    let compute_phase = stub_compute_phase(OK_GAS);
+                    let dst = VarAddr {
+                        anycast: anycast.then(|| Box::new(Anycast {
+                            depth: tycho_types::num::SplitDepth::MIN,
+                            rewrite_prefix: vec![0],
+                        })),
+                        address_len: Uint9::new(8),
+                        workchain: -1,
+                        address: vec![0],
+                    };
+                    let actions = make_action_list([OutAction::SendMsg {
+                        mode: if ignore_error { SendMsgFlags::IGNORE_ERROR } else { SendMsgFlags::empty() },
+                        out_msg: make_relaxed_message(
+                            RelaxedIntMsgInfo {
+                                dst: dst.into(),
+                                value: Tokens::new(100_000_000).into(),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        ),
+                    }]);
+                    let result = state.action_phase(ActionPhaseContext {
+                        received_message: None,
+                        original_balance: original_balance(&state, &compute_phase),
+                        new_state: StateInit::default(),
+                        actions,
+                        compute_phase: &compute_phase,
+                        inspector: None,
+                    })?;
+                    assert_eq!(result.action_phase.success, ignore_error, "source={source:?}, anycast={anycast}");
+                    if !ignore_error {
+                        assert_eq!(result.action_phase.result_code, ResultCode::InvalidDstAddr as i32);
+                    }
+                    assert_eq!(result.action_phase.messages_created, 0);
+                    assert_eq!(state.out_msgs.len(), 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_rewrites_masterchain_var_address() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let address = HashBytes([0x42; 32]);
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::empty(),
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: VarAddr {
+                        anycast: None,
+                        address_len: Uint9::new(256),
+                        workchain: -1,
+                        address: address.0.to_vec(),
+                    }
+                    .into(),
+                    value: Tokens::new(100_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+        assert!(result.action_phase.success);
+        assert_eq!(result.action_phase.messages_created, 1);
+        let message = state.out_msgs[0].load()?;
+        let MsgInfo::Int(info) = message.info else {
+            panic!("expected an internal message");
+        };
+        assert_eq!(info.dst, IntAddr::Std(StdAddr::new(-1, address)));
+        Ok(())
+    }
+
+    #[test]
+    fn send_message_ignores_logical_time_overflow_without_output() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_uninit(&params, &config, &STUB_ADDR, OK_BALANCE);
+        state.end_lt = u64::MAX;
+
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let previous_balance = state.balance.clone();
+        let actions = make_action_list([OutAction::SendMsg {
+            mode: SendMsgFlags::IGNORE_ERROR,
+            out_msg: make_relaxed_message(
+                RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: Tokens::new(500_000_000).into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ),
+        }]);
+
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance: original_balance(&state, &compute_phase),
+            new_state: StateInit::default(),
+            actions,
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+
+        assert!(result.action_phase.success);
+        assert_eq!(result.action_phase.skipped_actions, 1);
+        assert_eq!(result.action_phase.messages_created, 0);
+        assert_eq!(state.end_lt, u64::MAX);
+        assert!(state.out_msgs.is_empty());
+        assert_eq!(state.balance, previous_balance);
+        Ok(())
+    }
+
+    #[test]
     fn send_all_balance() -> Result<()> {
         let params = make_default_params();
         let config = make_default_config();
@@ -2025,6 +2205,128 @@ mod tests {
             state.balance.other,
             prev_balance.other.checked_sub(&sent_value.other)?
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn strict_send_enforces_extra_currency_count_limit() -> Result<()> {
+        struct TestCase {
+            entries: Vec<(u32, VarUint248)>,
+            expected_entries: Vec<(u32, VarUint248)>,
+            should_succeed: bool,
+        }
+
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        let account_other: ExtraCurrencyCollection = BTreeMap::from_iter([
+            (1u32, VarUint248::new(1000)),
+            (2u32, VarUint248::new(1000)),
+            (3u32, VarUint248::new(1000)),
+        ])
+        .try_into()?;
+
+        for TestCase {
+            entries,
+            expected_entries,
+            should_succeed,
+        } in [
+            TestCase {
+                entries: vec![],
+                expected_entries: vec![],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10))],
+                expected_entries: vec![(1, VarUint248::new(10))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                expected_entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(30)),
+                ],
+                expected_entries: vec![],
+                should_succeed: false,
+            },
+            TestCase {
+                entries: vec![(1, VarUint248::new(10)), (2, VarUint248::new(0))],
+                expected_entries: vec![(1, VarUint248::new(10))],
+                should_succeed: true,
+            },
+            TestCase {
+                entries: vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(0)),
+                ],
+                expected_entries: vec![],
+                should_succeed: false,
+            },
+        ] {
+            let mut state = ExecutorState::new_uninit(
+                &params,
+                &config,
+                &STUB_ADDR,
+                CurrencyCollection {
+                    tokens: OK_BALANCE,
+                    other: account_other.clone(),
+                },
+            );
+            let compute_phase = stub_compute_phase(OK_GAS);
+            let actions = make_action_list([OutAction::SendMsg {
+                mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                out_msg: make_relaxed_message(
+                    RelaxedIntMsgInfo {
+                        dst: STUB_ADDR.into(),
+                        value: CurrencyCollection {
+                            tokens: Tokens::ZERO,
+                            other: BTreeMap::from_iter(entries).try_into()?,
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                ),
+            }]);
+
+            let result = state.action_phase(ActionPhaseContext {
+                received_message: None,
+                original_balance: original_balance(&state, &compute_phase),
+                new_state: StateInit::default(),
+                actions,
+                compute_phase: &compute_phase,
+                inspector: None,
+            })?;
+
+            if should_succeed {
+                assert!(result.action_phase.success);
+                assert_eq!(result.action_phase.messages_created, 1);
+                let message = state.out_msgs.last().unwrap().load()?;
+                let MsgInfo::Int(info) = message.info else {
+                    panic!("expected an internal message");
+                };
+                assert_eq!(
+                    info.value.other,
+                    BTreeMap::from_iter(expected_entries).try_into()?
+                );
+            } else {
+                assert!(!result.action_phase.success);
+                assert_eq!(
+                    result.action_phase.result_code,
+                    ResultCode::TooManyExtraCurrencies as i32
+                );
+                assert_eq!(result.action_phase.messages_created, 0);
+                assert!(state.out_msgs.is_empty());
+            }
+        }
 
         Ok(())
     }
@@ -2690,6 +2992,13 @@ mod tests {
                 workchain: 0,
                 address: vec![0; 10],
             }),
+            // Masterchain addr_var cannot be delivered unless it is rewritten.
+            IntAddr::Var(VarAddr {
+                anycast: None,
+                address_len: Uint9::new(80),
+                workchain: -1,
+                address: vec![0; 10],
+            }),
         ];
 
         for dst in targets {
@@ -3194,6 +3503,36 @@ mod tests {
             assert_eq!(state.balance, prev_balance);
             assert_eq!(inspector.public_libs_diff, diff);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn change_library_rejects_unknown_mode_bits() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut state = ExecutorState::new_active(
+            &params, &config, &STUB_ADDR, OK_BALANCE,
+            Cell::empty_cell(), tvmasm!("ACCEPT"),
+        );
+        let compute_phase = stub_compute_phase(OK_GAS);
+        let original_balance = original_balance(&state, &compute_phase);
+        let AccountState::Active(new_state) = state.state.clone() else {
+            unreachable!()
+        };
+        let action = OutAction::ChangeLibrary {
+            mode: ChangeLibraryMode::from_bits_retain(4),
+            lib: LibRef::Hash(HashBytes::ZERO),
+        };
+        let result = state.action_phase(ActionPhaseContext {
+            received_message: None,
+            original_balance,
+            new_state,
+            actions: make_action_list([action]),
+            compute_phase: &compute_phase,
+            inspector: None,
+        })?;
+        assert!(!result.action_phase.success);
+        assert_eq!(result.action_phase.result_code, ResultCode::ActionInvalid as i32);
         Ok(())
     }
 }

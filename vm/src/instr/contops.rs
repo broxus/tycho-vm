@@ -1595,6 +1595,14 @@ mod tests {
     use crate::state::IntoCode;
 
     #[test]
+    fn execute_honors_continuation_nargs() {
+        assert_run_vm!(
+            "PUSHINT 111 PUSHINT 222 PUSHINT 333 PUSHCONT { DEPTH } SETCONTARGS 0,1 EXECUTE",
+            [] => [int 111, int 222, int 333, int 1]
+        );
+    }
+
+    #[test]
     #[traced_test]
     fn argument_contops() {
         assert_run_vm!(

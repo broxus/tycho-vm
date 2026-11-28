@@ -47,6 +47,14 @@ impl CurrencyOps {
         let stack = SafeRc::make_mut(&mut st.stack);
         let int = ok!(stack.pop_int());
         let mut builder = ok!(stack.pop_builder());
+        vm_ensure!(
+            int.has_correct_sign(signed),
+            IntegerOutOfRange {
+                min: 0,
+                max: (((1u16 << len_bits) - 1) * 8) as _,
+                actual: int.to_string(),
+            }
+        );
         SafeRc::make_mut(&mut builder).store_var_bigint(&int, len_bits, signed)?;
         ok!(stack.push_raw(builder));
         Ok(0)
@@ -547,6 +555,14 @@ mod test {
     use tycho_types::models::{Anycast, StdAddr};
 
     use super::*;
+
+    #[test]
+    fn unsigned_varint_rejects_negative_values() {
+        assert_run_vm!("NEWC PUSHINT -5 STGRAMS", [] => [int 0], exit_code: 5);
+        assert_run_vm!("NEWC PUSHINT -5 STVARUINT32", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT 1 PUSHINT -5 STGRAMS", [] => [int 0], exit_code: 7);
+        assert_run_vm!("PUSHINT -5 STGRAMS", [] => [int 0], exit_code: 2);
+    }
 
     #[test]
     #[traced_test]

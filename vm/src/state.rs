@@ -665,6 +665,7 @@ impl<'a> VmState<'a> {
             let (copy, skip) = match (pass_args, control_data.nargs) {
                 (Some(pass_args), Some(copy)) => (Some(copy as usize), (pass_args - copy) as usize),
                 (Some(pass_args), None) => (Some(pass_args as usize), 0),
+                (None, Some(copy)) => (Some(copy as usize), 0),
                 _ => (None, 0),
             };
 
@@ -1066,6 +1067,8 @@ struct OutOfGas;
 pub struct BehaviourModifiers {
     pub stop_on_accept: bool,
     pub chksig_always_succeed: bool,
+    /// Reject small-order and non-canonical Ed25519 public keys in signature opcodes.
+    pub strict_ed25519_keys: bool,
     pub enable_signature_domains: bool,
     pub signature_with_id: Option<i32>,
     #[cfg(feature = "tracing")]

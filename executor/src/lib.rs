@@ -201,6 +201,10 @@ impl<'a> Executor<'a> {
             }
         };
 
+        let end_lt = start_lt
+            .checked_add(1)
+            .context("transaction logical time overflow")?;
+
         let mut is_marks_authority = false;
         let mut is_suspended_by_marks = false;
         if self.params.authority_marks_enabled
@@ -224,7 +228,7 @@ impl<'a> Executor<'a> {
             orig_status,
             end_status,
             start_lt,
-            end_lt: start_lt + 1,
+            end_lt,
             out_msgs: Vec::new(),
             total_fees: Tokens::ZERO,
             burned: Tokens::ZERO,
@@ -501,6 +505,10 @@ impl<'a, 's> UncommittedTransaction<'a, 's> {
                 // state:AccountState
                 state.store_into(&mut account_storage, Cell::empty_context())?;
 
+                if !matches!(state, AccountState::Active(_)) {
+                    self.exec.cached_storage_stat = None;
+                }
+
                 // Update storage info.
                 self.exec.storage_stat.used = compute_storage_used(
                     prev_account_storage,
@@ -570,7 +578,8 @@ impl<'a, 's> UncommittedTransaction<'a, 's> {
     fn build_account_state(&self) -> Result<Option<AccountState>> {
         Ok(match self.exec.end_status {
             // Account was deleted.
-            AccountStatus::NotExists => None,
+            AccountStatus::NotExists if self.exec.balance.is_zero() => None,
+            AccountStatus::NotExists => Some(AccountState::Uninit),
             // Uninit account with zero balance is also treated as deleted.
             AccountStatus::Uninit if self.exec.balance.is_zero() => None,
             // Uninit account stays the same.
@@ -690,6 +699,11 @@ fn compute_storage_used(
         }
     }
 
+    // Without child references, previously cached cells cannot belong to this storage.
+    if new_storage.size_refs() == 0 {
+        *cache = None;
+    }
+
     // Init cache.
     let cache = cache.get_or_insert_with(OwnedExtStorageStat::unlimited);
     cache.set_unlimited();
@@ -796,6 +810,53 @@ mod tests {
 
     use super::*;
 
+    pub fn shared_dict_root<V: tycho_types::cell::Store>(
+        key_bits: u16,
+        depth: u16,
+        value: &V,
+    ) -> std::result::Result<Cell, tycho_types::error::Error> {
+        assert!(depth <= key_bits);
+        let remaining = key_bits - depth;
+        let mut leaf = CellBuilder::new();
+        // hml_same$11 with a zero suffix.
+        leaf.store_bit_one()?;
+        leaf.store_bit_one()?;
+        leaf.store_bit_zero()?;
+        leaf.store_uint(remaining as u64, (16 - remaining.leading_zeros()) as u16)?;
+        value.store_into(&mut leaf, Cell::empty_context())?;
+        let mut root = leaf.build()?;
+        for _ in 0..depth {
+            let mut fork = CellBuilder::new();
+            // hml_short$0 with an empty label, then two shared children.
+            fork.store_bit_zero()?;
+            fork.store_bit_zero()?;
+            fork.store_reference(root.clone())?;
+            fork.store_reference(root)?;
+            root = fork.build()?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn frozen_storage_excludes_cached_active_cells() {
+        let code = CellBuilder::build_from(123u32).unwrap();
+        let mut cache = Some(OwnedExtStorageStat::unlimited());
+        cache.as_mut().unwrap().add_cell(code);
+
+        let mut storage = CellBuilder::new();
+        storage.store_u64(1).unwrap();
+        CurrencyCollection::ZERO
+            .store_into(&mut storage, Cell::empty_context())
+            .unwrap();
+        AccountState::Frozen(HashBytes::ZERO)
+            .store_into(&mut storage, Cell::empty_context())
+            .unwrap();
+
+        let expected = compute_storage_used(None, storage.as_full_slice(), &mut None, true).unwrap();
+        let actual = compute_storage_used(None, storage.as_full_slice(), &mut cache, true).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     pub fn make_default_config() -> Rc<ParsedConfig> {
         thread_local! {
             pub static PARSED_CONFIG: Rc<ParsedConfig> = make_custom_config(|_| Ok(()));
@@ -835,6 +896,25 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn begin_rejects_logical_time_overflow() {
+        let params = make_default_params();
+        let config = make_default_config();
+        let address = StdAddr::new(0, HashBytes::ZERO);
+
+        let control = Executor::new(&params, &config)
+            .with_min_lt(u64::MAX - 1)
+            .begin(&address, None)
+            .unwrap();
+        assert_eq!(control.start_lt, u64::MAX - 1);
+        assert_eq!(control.end_lt, u64::MAX);
+
+        let result = Executor::new(&params, &config)
+            .with_min_lt(u64::MAX)
+            .begin(&address, None);
+        assert!(result.is_err(), "terminal logical time must be rejected");
     }
 
     pub fn make_message(

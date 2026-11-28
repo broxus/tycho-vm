@@ -169,6 +169,11 @@ impl ExecutorState<'_> {
             );
         }
 
+        // Credit or a failed bounce may leave value after storage marked the account deleted.
+        if self.end_status == AccountStatus::NotExists && !self.balance.is_zero() {
+            self.end_status = AccountStatus::Uninit;
+        }
+
         // Build transaction info.
         Ok(OrdinaryTxInfo {
             credit_first: !msg.bounce_enabled,
@@ -223,19 +228,22 @@ impl ExecutorState<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use anyhow::Result;
     use tycho_asm_macros::tvmasm;
     use tycho_types::cell::Lazy;
     use tycho_types::models::{
         Account, AccountState, AccountStatusChange, ComputePhaseSkipReason, CurrencyCollection,
-        ExtInMsgInfo, IntMsgInfo, MsgInfo, OptionalAccount, ShardAccount, SimpleLib, StateInit,
+        ExtInMsgInfo, ExtraCurrencyCollection, IntMsgInfo, MsgInfo, OptionalAccount, OutAction,
+        OwnedRelaxedMessage, RelaxedIntMsgInfo, SendMsgFlags, ShardAccount, SimpleLib, StateInit,
         StdAddr, StorageInfo, StorageUsed, TxInfo,
     };
-    use tycho_types::num::VarUint56;
+    use tycho_types::num::{VarUint56, VarUint248};
 
     use super::*;
-    use crate::tests::{make_default_config, make_default_params, make_message};
-    use crate::{Executor, PublicLibraryChange};
+    use crate::tests::{make_custom_config, make_default_config, make_default_params, make_message, shared_dict_root};
+    use crate::{Executor, ParsedConfig, PublicLibraryChange};
 
     const STUB_ADDR: StdAddr = StdAddr::new(0, HashBytes::ZERO);
     const MASTERCHAIN_ADDR: StdAddr = StdAddr::new(-1, HashBytes::ZERO);
@@ -257,6 +265,34 @@ mod tests {
             .collect::<Vec<_>>();
         items.sort_unstable_by_key(|(hash, _)| *hash);
         Dict::try_from_sorted_slice(&items).unwrap()
+    }
+
+    #[test]
+    fn masterchain_deploy_rejects_shared_private_library_dict() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        for depth in [16, 20, 24] {
+            let library = SimpleLib { public: false, root: Cell::empty_cell() };
+            let libraries = Dict::from_raw(Some(shared_dict_root(256, depth, &library)?));
+            let state_init = StateInit {
+                code: Some(Boc::decode(tvmasm!("ACCEPT"))?),
+                libraries,
+                ..Default::default()
+            };
+            let address = StdAddr::new(-1, *CellBuilder::build_from(&state_init)?.repr_hash());
+            let state = make_uninit_with_balance(&address, Tokens::new(1_000_000_000));
+            let msg = make_message(
+                ExtInMsgInfo { dst: address.clone().into(), ..Default::default() },
+                Some(state_init),
+                None,
+            );
+            let started = std::time::Instant::now();
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&address, true, &msg, &state);
+            eprintln!("shared private libraries depth={depth}: {:?}", started.elapsed());
+            assert!(matches!(output, Err(TxError::Skipped)));
+        }
+        Ok(())
     }
 
     fn set_libraries(state: &mut ExecutorState<'_>, libraries: Dict<HashBytes, SimpleLib>) {
@@ -300,6 +336,149 @@ mod tests {
             last_trans_hash: HashBytes([0x11; 32]),
             last_trans_lt: 1000,
         }
+    }
+
+    #[test]
+    fn bounce_no_funds_preserves_credited_balance() -> Result<()> {
+        let config = make_default_config();
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+        let other: ExtraCurrencyCollection =
+            BTreeMap::from_iter([(1u32, VarUint248::new(123_456_789))]).try_into()?;
+
+        for params in [
+            make_default_params(),
+            crate::ExecutorParams {
+                disable_delete_frozen_accounts: true,
+                charge_action_fees_on_fail: true,
+                strict_extra_currency: true,
+                ..make_default_params()
+            },
+        ] {
+            let message = make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection {
+                        tokens: Tokens::new(1),
+                        other: other.clone(),
+                    },
+                    bounce: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&STUB_ADDR, false, message, &original)?
+                .commit()?;
+            let tx = output.transaction.load()?;
+            let TxInfo::Ordinary(info) = tx.load_info()? else {
+                panic!("expected ordinary transaction");
+            };
+            assert!(matches!(info.bounce_phase, Some(tycho_types::models::BouncePhase::NoFunds(_))));
+            assert_eq!(tx.end_status, AccountStatus::Uninit);
+            assert!(!info.destroyed);
+            assert_eq!(output.new_state_meta.balance.tokens, Tokens::new(1));
+            assert_eq!(output.new_state_meta.balance.other, other);
+            assert!(output.new_state_meta.exists);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_account_bounce_and_nonbounce_controls() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+
+        for (bounce, value) in [(true, 1_000_000_000), (false, 1)] {
+            let message = make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection::new(value),
+                    bounce,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let output = Executor::new(&params, config.as_ref())
+                .begin_ordinary(&STUB_ADDR, false, message, &original)?
+                .commit()?;
+            let tx = output.transaction.load()?;
+            let TxInfo::Ordinary(info) = tx.load_info()? else {
+                panic!("expected ordinary transaction");
+            };
+            if bounce {
+                assert!(matches!(info.bounce_phase, Some(tycho_types::models::BouncePhase::Executed(_))));
+                assert!(!output.new_state_meta.exists);
+                assert_eq!(tx.end_status, AccountStatus::NotExists);
+            } else {
+                assert!(info.bounce_phase.is_none());
+                assert!(!output.new_state_meta.exists);
+            }
+            assert!(!info.destroyed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_bounce_keeps_credited_balance() -> Result<()> {
+        let params = make_default_params();
+        let config = make_custom_config(|config| {
+            let mut limits = ParsedConfig::DEFAULT_SIZE_LIMITS_CONFIG;
+            limits.max_msg_cells = 0;
+            config.params.set_size_limits(&limits)?;
+            Ok(())
+        });
+        let mut original = make_uninit_with_balance(&STUB_ADDR, Tokens::ZERO);
+        let mut account = original.load_account()?.unwrap();
+        account.storage_stat.due_payment = Some(Tokens::new(
+            config.gas_prices.delete_due_limit as u128 + 1,
+        ));
+        original.account = Lazy::new(&OptionalAccount(Some(account)))?;
+        let other: ExtraCurrencyCollection =
+            BTreeMap::from_iter([(1u32, VarUint248::new(123_456_789))]).try_into()?;
+        let message = make_message(
+            IntMsgInfo {
+                src: STUB_ADDR.into(),
+                dst: STUB_ADDR.into(),
+                value: CurrencyCollection {
+                    tokens: Tokens::new(1_000_000_000),
+                    other: other.clone(),
+                },
+                bounce: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let output = Executor::new(&params, config.as_ref())
+            .begin_ordinary(&STUB_ADDR, false, message, &original)?
+            .commit()?;
+        let tx = output.transaction.load()?;
+        let TxInfo::Ordinary(info) = tx.load_info()? else {
+            panic!("expected ordinary transaction");
+        };
+        let Some(tycho_types::models::BouncePhase::NoFunds(phase)) = info.bounce_phase else {
+            panic!("expected oversized NoFunds bounce");
+        };
+        assert_eq!(phase.req_fwd_fees, Tokens::MAX);
+        assert_eq!(tx.end_status, AccountStatus::Uninit);
+        assert!(output.new_state_meta.exists);
+        assert_eq!(output.new_state_meta.balance.other, other);
+        Ok(())
     }
 
     #[test]
@@ -381,6 +560,157 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_transaction_enforces_extra_currency_count_limit() -> Result<()> {
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        let account_other: ExtraCurrencyCollection = BTreeMap::from_iter([
+            (1u32, VarUint248::new(1000)),
+            (2u32, VarUint248::new(1000)),
+            (3u32, VarUint248::new(1000)),
+        ])
+        .try_into()?;
+
+        for (entries, should_succeed) in [
+            (
+                vec![(1, VarUint248::new(10)), (2, VarUint248::new(20))],
+                true,
+            ),
+            (
+                vec![
+                    (1, VarUint248::new(10)),
+                    (2, VarUint248::new(20)),
+                    (3, VarUint248::new(30)),
+                ],
+                false,
+            ),
+        ] {
+            let expected_other: ExtraCurrencyCollection =
+                BTreeMap::from_iter(entries.clone()).try_into()?;
+            let out_msg: Lazy<OwnedRelaxedMessage> = Lazy::new(&OwnedRelaxedMessage {
+                info: RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection {
+                        tokens: Tokens::ZERO,
+                        other: expected_other.clone(),
+                    },
+                    ..Default::default()
+                }
+                .into(),
+                init: None,
+                body: Cell::empty_cell().into(),
+                layout: None,
+            })?;
+            let actions = CellBuilder::build_from((
+                Cell::default(),
+                OutAction::SendMsg {
+                    mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                    out_msg,
+                },
+            ))?;
+
+            let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
+            let mut code = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
+            code.store_reference(actions)?;
+            let code_boc = Boc::encode(code.build()?);
+
+            let mut state = ExecutorState::new_active(
+                &params,
+                &config,
+                &STUB_ADDR,
+                CurrencyCollection {
+                    tokens: Tokens::new(1_000_000_000),
+                    other: account_other.clone(),
+                },
+                Cell::empty_cell(),
+                code_boc,
+            );
+            let info = state.run_ordinary_transaction(
+                false,
+                make_message(
+                    IntMsgInfo {
+                        src: STUB_ADDR.into(),
+                        dst: STUB_ADDR.into(),
+                        value: CurrencyCollection::new(1_000_000_000),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                ),
+                None,
+            )?;
+            let action_phase = info.action_phase.unwrap();
+
+            if should_succeed {
+                assert!(!info.aborted);
+                assert!(action_phase.success);
+                assert_eq!(action_phase.messages_created, 1);
+                let message = state.out_msgs.last().unwrap().load()?;
+                let MsgInfo::Int(info) = message.info else {
+                    panic!("expected an internal message");
+                };
+                assert_eq!(info.value.other, expected_other);
+            } else {
+                assert!(info.aborted);
+                assert!(!action_phase.success);
+                assert_eq!(action_phase.result_code, 44);
+                assert_eq!(action_phase.messages_created, 0);
+                assert!(state.out_msgs.is_empty());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_send_rejects_shared_zero_currency_dict() -> Result<()> {
+        let mut params = make_default_params();
+        params.strict_extra_currency = true;
+        let config = make_default_config();
+        for depth in [16, 20, 24] {
+            let other = ExtraCurrencyCollection::from(Dict::from_raw(Some(shared_dict_root(
+                32, depth, &VarUint248::new(0),
+            )?)));
+            let out_msg: Lazy<OwnedRelaxedMessage> = Lazy::new(&OwnedRelaxedMessage {
+                info: RelaxedIntMsgInfo {
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection { tokens: Tokens::ZERO, other },
+                    ..Default::default()
+                }.into(),
+                init: None,
+                body: Cell::empty_cell().into(),
+                layout: None,
+            })?;
+            let actions = CellBuilder::build_from((
+                Cell::default(),
+                OutAction::SendMsg { mode: SendMsgFlags::PAY_FEE_SEPARATELY, out_msg },
+            ))?;
+            let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
+            let mut code = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
+            code.store_reference(actions)?;
+            let mut state = ExecutorState::new_active(
+                &params, &config, &STUB_ADDR, Tokens::new(1_000_000_000),
+                Cell::empty_cell(), Boc::encode(code.build()?),
+            );
+            let started = std::time::Instant::now();
+            let info = state.run_ordinary_transaction(false, make_message(
+                IntMsgInfo {
+                    src: STUB_ADDR.into(),
+                    dst: STUB_ADDR.into(),
+                    value: CurrencyCollection::new(1_000_000_000),
+                    ..Default::default()
+                }, None, None,
+            ), None)?;
+            eprintln!("shared zero currencies depth={depth}: {:?}", started.elapsed());
+            let action = info.action_phase.expect("action phase");
+            assert!(!action.success);
+            assert_eq!(action.result_code, 44);
+            assert!(state.out_msgs.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn freeze_account() -> Result<()> {
         let params = make_default_params();
         let config = make_default_config();
@@ -456,6 +786,63 @@ mod tests {
             })
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn freeze_account_commits_only_frozen_storage() -> Result<()> {
+        let params = make_default_params();
+        let config = make_default_config();
+        let code = Boc::decode(tvmasm!(
+            "NEWC INT 123 STUR 32 ENDC POP c4 ACCEPT"
+        ))?;
+        let original = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(Account {
+                address: STUB_ADDR.into(),
+                storage_stat: StorageInfo {
+                    used: StorageUsed {
+                        bits: VarUint56::new(128),
+                        cells: VarUint56::new(1),
+                    },
+                    last_paid: params.block_unixtime - 1000,
+                    due_payment: Some(Tokens::new(2 * config.gas_prices.freeze_due_limit as u128)),
+                    ..Default::default()
+                },
+                last_trans_lt: 1001,
+                balance: CurrencyCollection::ZERO,
+                state: AccountState::Active(StateInit {
+                    code: Some(code),
+                    data: Some(CellBuilder::build_from(u32::MIN)?),
+                    ..Default::default()
+                }),
+            })))?,
+            last_trans_hash: HashBytes([0x11; 32]),
+            last_trans_lt: 1000,
+        };
+        let message = make_message(
+            IntMsgInfo {
+                src: STUB_ADDR.into(),
+                dst: STUB_ADDR.into(),
+                value: CurrencyCollection::new(1_000_000),
+                bounce: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let output = Executor::new(&params, config.as_ref())
+            .begin_ordinary(&STUB_ADDR, false, message, &original)?
+            .commit()?;
+        let account = output.new_state.load_account()?.expect("frozen account");
+        assert!(matches!(account.state, AccountState::Frozen(_)));
+        let mut storage = CellBuilder::new();
+        storage.store_u64(account.last_trans_lt)?;
+        account.balance.store_into(&mut storage, Cell::empty_context())?;
+        account.state.store_into(&mut storage, Cell::empty_context())?;
+        assert_eq!(account.storage_stat.used, StorageUsed {
+            bits: VarUint56::new(storage.size_bits() as u64),
+            cells: VarUint56::new(1),
+        });
         Ok(())
     }
 

@@ -183,6 +183,14 @@ impl DictOps {
         let mut cb;
         let mut key = if s.is_int() {
             let int = ok!(stack.pop_int());
+            vm_ensure!(
+                int.has_correct_sign(s.is_signed()),
+                IntegerOutOfRange {
+                    min: 0,
+                    max: n as _,
+                    actual: int.to_string(),
+                }
+            );
             cb = CellDataBuilder::new();
             cb.store_bigint(&int, n, s.is_signed())?;
             cb.as_data_slice()
@@ -211,7 +219,7 @@ impl DictOps {
         if mode == SetMode::Set {
             result?;
         } else {
-            ok!(stack.push_bool(result.unwrap_or_default()));
+            ok!(stack.push_bool(result?));
         }
         Ok(0)
     }
@@ -255,6 +263,14 @@ impl DictOps {
         let mut cb;
         let mut key = if s.is_int() {
             let int = ok!(stack.pop_int());
+            vm_ensure!(
+                int.has_correct_sign(s.is_signed()),
+                IntegerOutOfRange {
+                    min: 0,
+                    max: n as _,
+                    actual: int.to_string(),
+                }
+            );
             cb = CellDataBuilder::new();
             cb.store_bigint(&int, n, s.is_signed())?;
             cb.as_data_slice()
@@ -411,6 +427,14 @@ impl DictOps {
         let mut cb;
         let mut key = if s.is_int() {
             let int = ok!(stack.pop_int());
+            vm_ensure!(
+                int.has_correct_sign(s.is_signed()),
+                IntegerOutOfRange {
+                    min: 0,
+                    max: n as _,
+                    actual: int.to_string(),
+                }
+            );
             cb = CellDataBuilder::new();
             cb.store_bigint(&int, n, s.is_signed())?;
             cb.as_data_slice()
@@ -931,6 +955,22 @@ pub mod tests {
 
     use self::dict::{Dict, DictKey};
     use super::*;
+
+    #[test]
+    fn dict_add_propagates_insert_error() {
+        let mut value = CellBuilder::new();
+        value.store_zeros(1023).unwrap();
+        assert_run_vm!("DICTUADDB", [builder value, int 0, null, int 8] => [int 0], exit_code: 8);
+    }
+
+    #[test]
+    fn unsigned_dict_set_rejects_negative_key() {
+        assert_run_vm!("PUSHINT 1 NEWC STU 8 PUSHINT -1 NULL PUSHINT 8 DICTUSETB", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT 1 NEWC STU 8 PUSHINT -1 NULL PUSHINT 8 DICTUADDB", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT 1 NEWC STU 8 PUSHINT -1 NULL PUSHINT 8 DICTUSETGETB", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHNULL PUSHINT -1 NULL PUSHINT 8 DICTUSETGETOPTREF", [] => [int 0], exit_code: 5);
+        assert_run_vm!("PUSHINT 1 NEWC STU 8 PUSHINT -1 NULL PUSHINT 8 DICTISETB DROP", [] => []);
+    }
 
     #[test]
     #[traced_test]

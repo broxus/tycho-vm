@@ -287,6 +287,7 @@ impl StackOps {
         let stack = SafeRc::make_mut(&mut st.stack);
 
         let mut i = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
+        vm_ensure!(i == 0 || (i as usize) < stack.depth(), StackUnderflow(i as _));
         if let Some(diff) = i.checked_sub(STACK_FEE_THRESHOLD) {
             st.gas.try_consume(diff as u64)?;
         }
@@ -303,6 +304,7 @@ impl StackOps {
         let stack = SafeRc::make_mut(&mut st.stack);
 
         let x = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
+        vm_ensure!(x == 0 || (x as usize) < stack.depth(), StackUnderflow(x as _));
         if let Some(diff) = x.checked_sub(STACK_FEE_THRESHOLD) {
             st.gas.try_consume(diff as u64)?;
         }
@@ -320,6 +322,10 @@ impl StackOps {
         let y = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
         let x = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
 
+        vm_ensure!(
+            (x as usize + y as usize) <= stack.depth(),
+            StackUnderflow((x + y) as _)
+        );
         if x > 0 && y > 0 {
             if should_consume_gas(st.version)
                 && let Some(diff) = (x as u64 + y as u64).checked_sub(STACK_FEE_THRESHOLD as _)
@@ -340,6 +346,10 @@ impl StackOps {
 
         let y = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
         let x = ok!(stack.pop_smallint_range(0, max_stack_size(st.version)));
+        vm_ensure!(
+            (x as usize + y as usize) <= stack.depth(),
+            StackUnderflow((x + y) as _)
+        );
         if let Some(diff) = x.checked_sub(STACK_FEE_THRESHOLD) {
             st.gas.try_consume(diff as _)?;
         }
@@ -450,6 +460,28 @@ const STACK_FEE_THRESHOLD: u32 = 255;
 #[cfg(test)]
 mod tests {
     use tracing_test::traced_test;
+
+    #[test]
+    fn invalid_stack_depth_is_checked_before_variable_gas() {
+        assert_run_vm!("ROLLX", gas: 500, [int 1000] => [int 0], exit_code: 2);
+        assert_run_vm!("ROLLREVX", gas: 500, [int 1000] => [int 0], exit_code: 2);
+        assert_run_vm!("REVX", gas: 500, [int 1000, int 0] => [int 0], exit_code: 2);
+        assert_run_vm!("BLKSWX", gas: 500, [int 1000, int 1] => [int 0], exit_code: 2);
+    }
+
+    #[test]
+    fn blkswx_validates_zero_width_ranges() {
+        assert_run_vm!("BLKSWX", [int 5, int 0] => [int 0], exit_code: 2);
+        assert_run_vm!("BLKSWX", [int 0, int 5] => [int 0], exit_code: 2);
+        assert_run_vm!("BLKSWX", [int 0, int 0] => []);
+    }
+
+    #[test]
+    fn reverse_zero_items_is_noop() {
+        assert_run_vm!("REVX", [int 0, int 0] => []);
+        assert_run_vm!("REVX", [int 7, int 8, int 0, int 2] => [int 7, int 8]);
+        assert_run_vm!("REVX", [int 7, int 8, int 2, int 0] => [int 8, int 7]);
+    }
 
     #[test]
     #[traced_test]

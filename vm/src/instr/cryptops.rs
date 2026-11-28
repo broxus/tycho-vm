@@ -170,11 +170,13 @@ impl CryptOps {
         st.gas.try_consume_check_signature_gas()?;
 
         let is_valid = 'valid: {
-            let Some(pubkey) =
-                ed25519::PublicKey::from_bytes(key_bytes.as_slice().try_into().unwrap())
-            else {
+            let key_bytes = key_bytes.as_slice().try_into().unwrap();
+            let Some(pubkey) = ed25519::PublicKey::from_bytes(key_bytes) else {
                 break 'valid false;
             };
+            if st.modifiers.strict_ed25519_keys && pubkey.is_small_order() {
+                break 'valid false;
+            }
 
             pubkey.verify_tl(
                 ToSign {
@@ -488,6 +490,7 @@ enum HashSource {
 
 #[cfg(test)]
 mod tests {
+    use curve25519_dalek::constants::EIGHT_TORSION;
     use num_bigint::{BigInt, Sign};
     use sha2::Digest;
     use tracing_test::traced_test;
@@ -618,6 +621,14 @@ mod tests {
                 raw build_int(keypair.public_key.as_bytes()),
             ] => [int -1]
         );
+        assert_run_vm!(
+            "ED25519_CHKSIGNS",
+            [
+                raw build_slice(data),
+                raw build_slice(data_signature),
+                raw build_int(keypair.public_key.as_bytes()),
+            ] => [int -1]
+        );
 
         // Equivalent to `SHA256U` + `CHKSIGNU`
         assert_run_vm!(
@@ -679,6 +690,107 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    #[traced_test]
+    fn chksign_rejects_weak_points() {
+        let mut identity = [0; 32];
+        identity[0] = 1;
+
+        let data = b"tycho-p6-vm-weak-key";
+        let mut identity_signature = [0; 64];
+        identity_signature[..32].copy_from_slice(&identity);
+
+        for weak_key in EIGHT_TORSION.map(|point| point.compress().to_bytes()) {
+            assert_run_vm!(
+                "CHKSIGNS",
+                state: |st| st.modifiers.strict_ed25519_keys = true,
+                [
+                    raw build_slice(data),
+                    raw build_slice(identity_signature),
+                    raw build_int(weak_key),
+                ] => [int 0]
+            );
+            assert_run_vm!(
+                "ED25519_CHKSIGNS",
+                state: |st| st.modifiers.strict_ed25519_keys = true,
+                [
+                    raw build_slice(data),
+                    raw build_slice(identity_signature),
+                    raw build_int(weak_key),
+                ] => [int 0]
+            );
+            assert_run_vm!(
+                "CHKSIGNU",
+                state: |st| st.modifiers.strict_ed25519_keys = true,
+                [
+                    int 123,
+                    raw build_slice(identity_signature),
+                    raw build_int(weak_key),
+                ] => [int 0]
+            );
+        }
+
+        // The rule applies to the key only; small-order signature R is not a gate.
+
+        assert_run_vm!(
+            "INT 123 SIGNDOMAIN_PUSH CHKSIGNS",
+            state: |st| {
+                st.modifiers.enable_signature_domains = true;
+                st.modifiers.strict_ed25519_keys = true;
+            },
+            [
+                raw build_slice(data),
+                raw build_slice(identity_signature),
+                raw build_int(identity),
+            ] => [int 0]
+        );
+    }
+
+    #[test]
+    fn chksign_rejects_zero_key_forgery_vectors() {
+        let zero_key = [0u8; 32];
+        let mut identity_key = [0u8; 32];
+        identity_key[0] = 1;
+        let mut identity_r = [0u8; 64];
+        identity_r[0] = 1;
+        let mut order_two_r = [0u8; 64];
+        order_two_r[0] = 0xec;
+        order_two_r[1..31].fill(0xff);
+        order_two_r[31] = 0x7f;
+
+        assert!(ed25519::PublicKey::from_bytes(zero_key).is_some());
+        assert!(ed25519::PublicKey::from_bytes(identity_key).is_some());
+
+        assert_run_vm!(
+            "CHKSIGNU",
+            [int 0, raw build_slice(identity_r), raw build_int(zero_key)] => [int -1]
+        );
+        assert_run_vm!(
+            "CHKSIGNS",
+            [raw build_slice(b"arbitrary-message"), raw build_slice(identity_r), raw build_int(identity_key)] => [int -1]
+        );
+        assert_run_vm!(
+            "ED25519_CHKSIGNS",
+            [raw build_slice(b"arbitrary-message"), raw build_slice(identity_r), raw build_int(identity_key)] => [int -1]
+        );
+
+        assert_run_vm!(
+            "CHKSIGNU",
+            state: |st| st.modifiers.strict_ed25519_keys = true,
+            [int 0, raw build_slice(identity_r), raw build_int(zero_key)] => [int 0]
+        );
+        assert_run_vm!(
+            "CHKSIGNS",
+            state: |st| st.modifiers.strict_ed25519_keys = true,
+            [raw build_slice(b"arbitrary-message"), raw build_slice(order_two_r), raw build_int(zero_key)] => [int 0]
+        );
+        assert_run_vm!(
+            "CHKSIGNS",
+            state: |st| st.modifiers.strict_ed25519_keys = true,
+            [raw build_slice(b"arbitrary-message"), raw build_slice(identity_r), raw build_int(identity_key)] => [int 0]
+        );
     }
 
     #[test]
